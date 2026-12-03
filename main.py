@@ -4669,8 +4669,37 @@ def admin_calendar(
         </div>
 
     </div>
+    <style>
+      .calendar-event {{ touch-action: pan-y; -webkit-user-select:none; user-select:none; cursor:grab; }}
+      .calendar-event.touch-dragging {{ opacity:.55; outline:3px dashed #2563eb; }}
+      .calendar td.drop-target {{ outline:3px solid #2563eb; outline-offset:-3px; background:#dbeafe !important; }}
+      @media (max-width: 768px) {{ .calendar td {{ min-height:90px; }} .calendar-event {{ display:block; }} }}
+    </style>
     <script>
     let draggedVisitId = null;
+    let touchDrag = null;
+    let touchHoldTimer = null;
+    let touchTargetCell = null;
+    let suppressCalendarClick = false;
+    document.addEventListener('click', e => {{
+      if (!suppressCalendarClick) return;
+      const eventLink = e.target.closest && e.target.closest('.calendar-event');
+      if (eventLink) {{ e.preventDefault(); e.stopPropagation(); }}
+      suppressCalendarClick = false;
+    }}, true);
+
+    async function moveCalendarVisit(id, cell) {{
+      const dateLink = cell && cell.querySelector('a[href*="/admin/visits/add?date="]');
+      if (!id || !dateLink) return;
+      const newDate = new URL(dateLink.href).searchParams.get('date');
+      const body = new URLSearchParams({{new_date:newDate}});
+      try {{
+        const res = await fetch('/admin/visits/' + id + '/move', {{method:'POST', headers:{{'Content-Type':'application/x-www-form-urlencoded'}}, body}});
+        const data = await res.json();
+        if (data.ok) location.reload(); else alert(data.message || '移動できませんでした');
+      }} catch (err) {{ alert('通信に失敗しました。もう一度お試しください。'); }}
+    }}
+
     document.querySelectorAll('.calendar-event[draggable="true"]').forEach(el => {{
       el.addEventListener('dragstart', e => {{ draggedVisitId = el.dataset.visitId; e.dataTransfer.setData('text/plain', draggedVisitId); }});
     }});
@@ -4680,14 +4709,57 @@ def admin_calendar(
       cell.addEventListener('drop', async e => {{
         e.preventDefault(); cell.classList.remove('drop-target');
         const id = e.dataTransfer.getData('text/plain') || draggedVisitId;
-        const dateLink = cell.querySelector('a[href*="/admin/visits/add?date="]');
-        if (!id || !dateLink) return;
-        const newDate = new URL(dateLink.href).searchParams.get('date');
-        const body = new URLSearchParams({{new_date:newDate}});
-        const res = await fetch('/admin/visits/' + id + '/move', {{method:'POST', headers:{{'Content-Type':'application/x-www-form-urlencoded'}}, body}});
-        const data = await res.json();
-        if (data.ok) location.reload(); else alert(data.message || '移動できませんでした');
+        await moveCalendarVisit(id, cell);
       }});
+    }});
+
+    // スマホ：予定を少し長押ししてから指を動かすと、別の日付へドラッグできます。
+    document.querySelectorAll('.calendar-event[draggable="true"]').forEach(el => {{
+      el.addEventListener('touchstart', e => {{
+        if (!e.touches || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        touchDrag = {{id:el.dataset.visitId, element:el, startX:t.clientX, startY:t.clientY, active:false}};
+        touchHoldTimer = setTimeout(() => {{
+          if (!touchDrag) return;
+          touchDrag.active = true;
+          el.classList.add('touch-dragging');
+          if (navigator.vibrate) navigator.vibrate(25);
+        }}, 250);
+      }}, {{passive:true}});
+      el.addEventListener('touchmove', e => {{
+        if (!touchDrag || !e.touches || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const dx = Math.abs(t.clientX - touchDrag.startX);
+        const dy = Math.abs(t.clientY - touchDrag.startY);
+        if (!touchDrag.active && (dx > 12 || dy > 12)) {{
+          clearTimeout(touchHoldTimer);
+          touchDrag = null;
+          return; // 通常のページスクロールを優先
+        }}
+        if (!touchDrag.active) return;
+        e.preventDefault();
+        const under = document.elementFromPoint(t.clientX, t.clientY);
+        const cell = under && under.closest('.calendar td:not(.empty)');
+        if (touchTargetCell && touchTargetCell !== cell) touchTargetCell.classList.remove('drop-target');
+        touchTargetCell = cell || null;
+        if (touchTargetCell) touchTargetCell.classList.add('drop-target');
+      }}, {{passive:false}});
+      const finishTouchDrag = async e => {{
+        clearTimeout(touchHoldTimer);
+        if (!touchDrag) return;
+        const state = touchDrag;
+        touchDrag = null;
+        state.element.classList.remove('touch-dragging');
+        if (touchTargetCell) touchTargetCell.classList.remove('drop-target');
+        if (state.active && touchTargetCell) {{
+          suppressCalendarClick = true;
+          const target = touchTargetCell;
+          touchTargetCell = null;
+          await moveCalendarVisit(state.id, target);
+        }} else {{ touchTargetCell = null; }}
+      }};
+      el.addEventListener('touchend', finishTouchDrag, {{passive:true}});
+      el.addEventListener('touchcancel', finishTouchDrag, {{passive:true}});
     }});
     </script>
     </body>
