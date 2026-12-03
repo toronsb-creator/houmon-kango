@@ -1,10 +1,13 @@
-from fastapi import FastAPI, Form
+from fastapi import FastAPI, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
 import sqlite3
 from datetime import date, datetime, timedelta
 import calendar
 import html
 import os
+import hmac
+import hashlib
+import secrets
 from urllib.parse import quote
 
 app = FastAPI()
@@ -101,6 +104,55 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", BASE_DIR)
 os.makedirs(DATA_DIR, exist_ok=True)
 DB = os.path.join(DATA_DIR, "database.db")
+
+
+def _session_secret():
+    """DB内に保持する署名鍵。Render再起動後も同じログインCookieを検証できる。"""
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    cur.execute("SELECT value FROM app_settings WHERE key='staff_session_secret'")
+    row = cur.fetchone()
+    if row is None:
+        value = secrets.token_hex(32)
+        cur.execute("INSERT INTO app_settings(key,value) VALUES('staff_session_secret',?)", (value,))
+        conn.commit()
+    else:
+        value = row['value']
+    conn.close()
+    return value.encode('utf-8')
+
+
+def _make_staff_token(staff_id):
+    payload = f"{int(staff_id)}:staff"
+    signature = hmac.new(_session_secret(), payload.encode(), hashlib.sha256).hexdigest()
+    return payload + ":" + signature
+
+
+def _read_staff_token(token):
+    try:
+        staff_id_text, role, signature = token.split(":", 2)
+        payload = f"{staff_id_text}:{role}"
+        expected = hmac.new(_session_secret(), payload.encode(), hashlib.sha256).hexdigest()
+        if role != "staff" or not hmac.compare_digest(signature, expected):
+            return None
+        return int(staff_id_text)
+    except (ValueError, TypeError):
+        return None
+
+
+@app.middleware("http")
+async def protect_staff_urls(request: Request, call_next):
+    # /staff/{id} は必ずログインCookieの本人IDと一致させる。
+    parts = request.url.path.strip("/").split("/")
+    if len(parts) >= 2 and parts[0] == "staff" and parts[1].isdigit():
+        logged_in_id = _read_staff_token(request.cookies.get("staff_session"))
+        if logged_in_id is None:
+            return RedirectResponse("/", status_code=303)
+        if logged_in_id != int(parts[1]):
+            return HTMLResponse("<meta charset='utf-8'><h2>このページを表示する権限がありません。</h2>", status_code=403)
+        request.state.staff_id = logged_in_id
+    return await call_next(request)
 
 
 # =========================================================
@@ -843,6 +895,7 @@ def staff_nav(staff_id):
     <div class="nav">
         <a href="/staff/{staff_id}">ホーム</a>
         <a href="/staff/{staff_id}/calendar">カレンダー</a>
+        <a href="/staff/{staff_id}/calendar/week">週間予定（編集）</a>
         <a href="/staff/{staff_id}/visits">訪問予定</a>
         <a href="/staff/{staff_id}/leave">休暇申請</a>
         <a href="/staff/{staff_id}/requests">休暇履歴・申請状況</a>
@@ -946,10 +999,12 @@ def login(
     if staff["role"] == "admin":
         return RedirectResponse("/admin", status_code=303)
 
-    return RedirectResponse(
-        f"/staff/{staff['id']}",
-        status_code=303
+    response = RedirectResponse(f"/staff/{staff['id']}", status_code=303)
+    response.set_cookie(
+        "staff_session", _make_staff_token(staff["id"]),
+        httponly=True, secure=True, samesite="lax", max_age=60 * 60 * 24 * 30, path="/"
     )
+    return response
 
 
 # =========================================================
@@ -980,14 +1035,14 @@ def staff_home(staff_id: int):
         SELECT
             visits.*,
             clients.name AS client_name,
-            clients.phone AS client_phone
+            clients.phone AS client_phone,
+            staff.name AS staff_name
         FROM visits
-        LEFT JOIN clients
-        ON visits.client_id = clients.id
-        WHERE visits.staff_id = ?
-        AND visits.visit_date = ?
-        ORDER BY visits.visit_time
-    """, (staff_id, today))
+        JOIN staff ON staff.id = visits.staff_id
+        LEFT JOIN clients ON visits.client_id = clients.id
+        WHERE visits.visit_date = ?
+        ORDER BY visits.visit_time, staff.name
+    """, (today,))
 
     visits = cur.fetchall()
 
@@ -1004,6 +1059,7 @@ def staff_home(staff_id: int):
         <div class="event">
             <strong>{html.escape(visit["visit_time"])}</strong><br>
             {html.escape(client_name)}<br>
+            <small>担当：{html.escape(visit["staff_name"])}</small><br>
             {(f'<a href="https://www.google.com/maps/search/?api=1&query={quote(visit["address"] or "")}" target="_blank" rel="noopener">{html.escape(visit["address"] or "")} 🗺️</a>') if visit["address"] else ""}<br>
             {phone_html}
         </div>
@@ -1053,7 +1109,7 @@ def staff_home(staff_id: int):
 
         <div class="card">
 
-            <h2>今日の訪問予定</h2>
+            <h2>今日の訪問予定（全スタッフ）</h2>
 
             {events}
 
@@ -1112,18 +1168,17 @@ def staff_calendar(
         SELECT
             visits.*,
             clients.name AS client_name,
-            staff.calendar_color AS staff_color
+            staff.calendar_color AS staff_color,
+            staff.name AS staff_name
         FROM visits
         JOIN staff ON visits.staff_id = staff.id
         LEFT JOIN clients
         ON visits.client_id = clients.id
-        WHERE visits.staff_id = ?
-        AND visits.visit_date >= ?
+        WHERE visits.visit_date >= ?
         AND visits.visit_date < ?
         AND (? = 'all' OR COALESCE(visits.service_type, '看護') = ?)
-        ORDER BY visits.visit_date, visits.visit_time
+        ORDER BY visits.visit_date, visits.visit_time, staff.name
     """, (
-        staff_id,
         first_day.isoformat(),
         next_month_date.isoformat(),
         service_type, service_type
@@ -1182,7 +1237,7 @@ def staff_calendar(
                 <div class="event" style="{event_style}">
                     <strong>{html.escape(visit["visit_time"])}{('〜' + html.escape(visit['end_time'])) if visit['end_time'] else ''}</strong><br>
                     {html.escape(client_name)} {"【休み】" if is_off else ""}<br>
-                    <small>{html.escape(visit['service_type'] or '看護')}</small>
+                    <small>{html.escape(visit['staff_name'])} ／ {html.escape(visit['service_type'] or '看護')}</small>
                 </div>
                 """
 
@@ -1221,14 +1276,14 @@ def staff_calendar(
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>自分のカレンダー</title>
+        <title>全スタッフのカレンダー</title>
         {CSS}
     </head>
 
     <body>
 
     <header>
-        <h1>{html.escape(staff["name"])}さんのカレンダー</h1>
+        <h1>全スタッフのカレンダー</h1>
     </header>
 
     <div class="container">
@@ -1302,13 +1357,14 @@ def staff_visits(staff_id: int):
             visits.*,
             clients.name AS client_name,
             clients.phone AS client_phone,
-            clients.address AS client_address
+            clients.address AS client_address,
+            staff.name AS staff_name
         FROM visits
+        JOIN staff ON staff.id = visits.staff_id
         LEFT JOIN clients
         ON visits.client_id = clients.id
-        WHERE visits.staff_id = ?
-        ORDER BY visits.visit_date, visits.visit_time
-    """, (staff_id,))
+        ORDER BY visits.visit_date, visits.visit_time, staff.name
+    """)
 
     visits = cur.fetchall()
     conn.close()
@@ -1374,6 +1430,7 @@ def staff_visits(staff_id: int):
             day_rows += f"""
                 <tr>
                     <td class="time-cell">{html.escape(visit["visit_time"] or "")}</td>
+                    <td>{html.escape(visit["staff_name"] or "")}</td>
                     <td>{html.escape(service_type or "看護")}</td>
                     <td><strong>{html.escape(client_name or "")}</strong></td>
                     <td>{phone_html}</td>
@@ -1400,7 +1457,7 @@ def staff_visits(staff_id: int):
                     <table class="day-visit-table">
                         <thead>
                             <tr>
-                                <th>時間</th><th>区分</th><th>利用者</th><th>電話</th>
+                                <th>時間</th><th>担当スタッフ</th><th>区分</th><th>利用者</th><th>電話</th>
                                 <th>訪問先</th><th>メモ</th><th>ルート</th>
                             </tr>
                         </thead>
@@ -1457,12 +1514,12 @@ def staff_visits(staff_id: int):
         </style>
     </head>
     <body>
-    <header><h1>自分の訪問予定</h1></header>
+    <header><h1>全スタッフの訪問予定</h1></header>
     <div class="container">
         {staff_nav(staff_id)}
         <div class="card">
             <p class="small">
-                日付ごとに訪問予定をまとめています。「ここへ行く」は現在地から訪問先まで、「次の患者へ」は同日の次の訪問先までのルートをGoogleマップで開きます。
+                全スタッフの予定を日付ごとに表示しています。「ここへ行く」は訪問先、「次の患者へ」は同日の次の訪問先までのルートをGoogleマップで開きます。
             </p>
             {day_sections}
         </div>
@@ -1470,6 +1527,92 @@ def staff_visits(staff_id: int):
     </body>
     </html>
     """)
+
+
+# =========================================================
+# スタッフ：週間予定（全員閲覧・本人分のみ編集）
+# =========================================================
+
+@app.get("/staff/{staff_id}/calendar/week", response_class=HTMLResponse)
+def staff_week_calendar(staff_id: int, start_date: str = ""):
+    try:
+        start = date.fromisoformat(start_date) if start_date else date.today()
+        start -= timedelta(days=start.weekday())
+    except ValueError:
+        start = date.today() - timedelta(days=date.today().weekday())
+    end = start + timedelta(days=6)
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT id, name, staff_number FROM staff ORDER BY COALESCE(staff_number,999999), name")
+    staff_rows = cur.fetchall()
+    cur.execute('SELECT visits.*, staff.name AS staff_name, COALESCE(clients.name, visits.patient_name) AS client_name FROM visits JOIN staff ON staff.id=visits.staff_id LEFT JOIN clients ON clients.id=visits.client_id WHERE visits.visit_date BETWEEN ? AND ? ORDER BY visits.visit_date, visits.visit_time, staff.name', (start.isoformat(), end.isoformat()))
+    visits = cur.fetchall()
+    conn.close()
+    grouped = {}
+    for v in visits:
+        grouped.setdefault(v["visit_date"], []).append(v)
+    weekday = "月火水木金土日"
+    sections = ""
+    for i in range(7):
+        d = start + timedelta(days=i)
+        rows = ""
+        for v in grouped.get(d.isoformat(), []):
+            own = v["staff_id"] == staff_id
+            action = ""
+            if own:
+                action = f'''<details class="edit-own"><summary>自分の予定を編集</summary>
+                <form method="post" action="/staff/{staff_id}/calendar/week/{v['id']}/edit">
+                <label>日付 <input type="date" name="visit_date" value="{html.escape(v['visit_date'])}" required></label>
+                <label>開始 <input type="time" name="visit_time" value="{html.escape(v['visit_time'] or '')}" required></label>
+                <label>終了 <input type="time" name="end_time" value="{html.escape(v['end_time'] or '')}"></label>
+                <label>メモ <input name="memo" value="{html.escape(v['memo'] or '', quote=True)}"></label>
+                <button type="submit">変更を保存</button></form>
+                <form method="post" action="/staff/{staff_id}/calendar/week/{v['id']}/delete" onsubmit="return confirm('この予定を削除しますか？')"><button class="danger">自分の予定を削除</button></form></details>'''
+            rows += f'''<tr><td>{html.escape(v['visit_time'] or '')}〜{html.escape(v['end_time'] or '')}</td>
+            <td>{html.escape(v['staff_name'])}{'（自分）' if own else ''}</td>
+            <td>{html.escape(v['client_name'] or '利用者未設定')}</td><td>{html.escape(v['service_type'] or '看護')}</td>
+            <td>{html.escape(v['address'] or '')}</td><td>{html.escape(v['memo'] or '')}</td><td>{action or '閲覧のみ'}</td></tr>'''
+        sections += f'''<section class="card"><h3>{d.month}/{d.day}（{weekday[i]}）</h3>
+        <div style="overflow-x:auto"><table><tr><th>時間</th><th>担当</th><th>利用者</th><th>区分</th><th>住所</th><th>メモ</th><th>操作</th></tr>
+        {rows or '<tr><td colspan="7">予定なし</td></tr>'}</table></div></section>'''
+    prev = start - timedelta(days=7); nxt = start + timedelta(days=7)
+    return HTMLResponse(f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>週間予定</title>{CSS}
+    <style>.edit-own{{min-width:220px}}.edit-own form{{display:grid;gap:6px;margin:8px 0}}.edit-own label{{font-size:12px}}.edit-own input{{max-width:180px}}@media print{{.no-print,details{{display:none!important}}}}</style></head><body>
+    <header><h1>全スタッフ週間予定</h1></header><div class="container">{staff_nav(staff_id)}
+    <div class="card no-print"><div class="calendar-nav"><a href="/staff/{staff_id}/calendar/week?start_date={prev.isoformat()}">← 前週</a>
+    <strong>{start:%Y/%m/%d}〜{end:%Y/%m/%d}</strong><a href="/staff/{staff_id}/calendar/week?start_date={nxt.isoformat()}">次週 →</a></div>
+    <form method="get"><input type="date" name="start_date" value="{start.isoformat()}"><button>表示</button><button type="button" onclick="window.print()">印刷／PDF</button></form>
+    <p>全スタッフの予定を確認できます。編集・削除できるのは自分の予定だけです。</p></div>{sections}</div></body></html>''')
+
+
+@app.post("/staff/{staff_id}/calendar/week/{visit_id}/edit")
+def staff_week_edit(staff_id: int, visit_id: int, visit_date: str = Form(...), visit_time: str = Form(...), end_time: str = Form(""), memo: str = Form("")):
+    try:
+        parsed = date.fromisoformat(visit_date).isoformat()
+    except ValueError:
+        return HTMLResponse("<meta charset='utf-8'>日付が正しくありません。", status_code=400)
+    conn = get_db(); cur = conn.cursor()
+    cur.execute("SELECT staff_id FROM visits WHERE id=?", (visit_id,)); row = cur.fetchone()
+    if row is None or row["staff_id"] != staff_id:
+        conn.close()
+        return HTMLResponse("<meta charset='utf-8'>自分の予定以外は編集できません。", status_code=403)
+    conflict = visit_conflict(conn, staff_id, parsed, visit_time, end_time, exclude_id=visit_id)
+    if conflict:
+        conn.close(); return HTMLResponse(f"<meta charset='utf-8'>{html.escape(conflict)} <a href='/staff/{staff_id}/calendar/week'>戻る</a>", status_code=400)
+    cur.execute("UPDATE visits SET visit_date=?, visit_time=?, end_time=?, memo=? WHERE id=? AND staff_id=?", (parsed, visit_time, end_time, memo, visit_id, staff_id))
+    conn.commit(); conn.close()
+    return RedirectResponse(f"/staff/{staff_id}/calendar/week?start_date={parsed}", status_code=303)
+
+
+@app.post("/staff/{staff_id}/calendar/week/{visit_id}/delete")
+def staff_week_delete(staff_id: int, visit_id: int):
+    conn = get_db(); cur = conn.cursor()
+    cur.execute("DELETE FROM visits WHERE id=? AND staff_id=?", (visit_id, staff_id))
+    changed = cur.rowcount
+    conn.commit(); conn.close()
+    if not changed:
+        return HTMLResponse("<meta charset='utf-8'>自分の予定以外は削除できません。", status_code=403)
+    return RedirectResponse(f"/staff/{staff_id}/calendar/week", status_code=303)
 
 
 # =========================================================
