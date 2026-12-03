@@ -1541,48 +1541,83 @@ def staff_week_calendar(staff_id: int, start_date: str = ""):
     except ValueError:
         start = date.today() - timedelta(days=date.today().weekday())
     end = start + timedelta(days=6)
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT id, name, staff_number FROM staff ORDER BY COALESCE(staff_number,999999), name")
+    conn = get_db(); cur = conn.cursor()
+    cur.execute("SELECT id, name, staff_number FROM staff WHERE COALESCE(show_in_schedule,1)=1 ORDER BY COALESCE(staff_number,999999), name")
     staff_rows = cur.fetchall()
-    cur.execute('SELECT visits.*, staff.name AS staff_name, COALESCE(clients.name, visits.patient_name) AS client_name FROM visits JOIN staff ON staff.id=visits.staff_id LEFT JOIN clients ON clients.id=visits.client_id WHERE visits.visit_date BETWEEN ? AND ? ORDER BY visits.visit_date, visits.visit_time, staff.name', (start.isoformat(), end.isoformat()))
+    cur.execute('''SELECT visits.*, staff.name AS staff_name, COALESCE(clients.name, visits.patient_name) AS client_name
+        FROM visits JOIN staff ON staff.id=visits.staff_id LEFT JOIN clients ON clients.id=visits.client_id
+        WHERE visits.visit_date BETWEEN ? AND ? ORDER BY visits.visit_date, visits.visit_time, staff.name''', (start.isoformat(), end.isoformat()))
     visits = cur.fetchall()
+    cur.execute("SELECT id, name FROM clients ORDER BY name")
+    clients = cur.fetchall()
     conn.close()
     grouped = {}
-    for v in visits:
-        grouped.setdefault(v["visit_date"], []).append(v)
-    weekday = "月火水木金土日"
-    sections = ""
+    for v in visits: grouped.setdefault(v["visit_date"], {}).setdefault(v["staff_id"], []).append(v)
+    weekday = "月火水木金土日"; sections = ""
     for i in range(7):
-        d = start + timedelta(days=i)
-        rows = ""
-        for v in grouped.get(d.isoformat(), []):
-            own = v["staff_id"] == staff_id
-            action = ""
-            if own:
-                action = f'''<details class="edit-own"><summary>自分の予定を編集</summary>
-                <form method="post" action="/staff/{staff_id}/calendar/week/{v['id']}/edit">
-                <label>日付 <input type="date" name="visit_date" value="{html.escape(v['visit_date'])}" required></label>
-                <label>開始 <input type="time" name="visit_time" value="{html.escape(v['visit_time'] or '')}" required></label>
-                <label>終了 <input type="time" name="end_time" value="{html.escape(v['end_time'] or '')}"></label>
-                <label>メモ <input name="memo" value="{html.escape(v['memo'] or '', quote=True)}"></label>
-                <button type="submit">変更を保存</button></form>
-                <form method="post" action="/staff/{staff_id}/calendar/week/{v['id']}/delete" onsubmit="return confirm('この予定を削除しますか？')"><button class="danger">自分の予定を削除</button></form></details>'''
-            rows += f'''<tr><td>{html.escape(v['visit_time'] or '')}〜{html.escape(v['end_time'] or '')}</td>
-            <td>{html.escape(v['staff_name'])}{'（自分）' if own else ''}</td>
-            <td>{html.escape(v['client_name'] or '利用者未設定')}</td><td>{html.escape(v['service_type'] or '看護')}</td>
-            <td>{html.escape(v['address'] or '')}</td><td>{html.escape(v['memo'] or '')}</td><td>{action or '閲覧のみ'}</td></tr>'''
-        sections += f'''<section class="card"><h3>{d.month}/{d.day}（{weekday[i]}）</h3>
-        <div style="overflow-x:auto"><table><tr><th>時間</th><th>担当</th><th>利用者</th><th>区分</th><th>住所</th><th>メモ</th><th>操作</th></tr>
-        {rows or '<tr><td colspan="7">予定なし</td></tr>'}</table></div></section>'''
-    prev = start - timedelta(days=7); nxt = start + timedelta(days=7)
+        d = start + timedelta(days=i); staff_sections = ""
+        day_groups = grouped.get(d.isoformat(), {})
+        for st in staff_rows:
+            own = st["id"] == staff_id
+            items = day_groups.get(st["id"], [])
+            cards = ""
+            for v in items:
+                edit = ""
+                if own:
+                    edit = f'''<details class="own-edit"><summary>自分の予定を編集</summary>
+                    <form method="post" action="/staff/{staff_id}/calendar/week/{v['id']}/edit">
+                    <label>日付<input type="date" name="visit_date" value="{html.escape(v['visit_date'])}" required></label>
+                    <label>開始<input type="time" name="visit_time" value="{html.escape(v['visit_time'] or '')}" required></label>
+                    <label>終了<input type="time" name="end_time" value="{html.escape(v['end_time'] or '')}"></label>
+                    <label>メモ<input name="memo" value="{html.escape(v['memo'] or '', quote=True)}"></label><button>保存</button></form>
+                    <form method="post" action="/staff/{staff_id}/calendar/week/{v['id']}/delete" onsubmit="return confirm('この予定を削除しますか？')"><button class="danger">削除</button></form></details>'''
+                cards += f'''<article class="visit-card"><div class="visit-time">{html.escape(v['visit_time'] or '')}〜{html.escape(v['end_time'] or '')}</div>
+                <div class="visit-main"><strong>{html.escape(v['client_name'] or '利用者未設定')}</strong><span class="tag">{html.escape(v['service_type'] or '看護')}</span>
+                <div class="muted">{html.escape(v['address'] or '')}</div>{('<div class="muted">'+html.escape(v['memo'] or '')+'</div>') if v['memo'] else ''}</div>
+                <div class="visit-actions">{edit or '<span class="readonly">閲覧のみ</span>'}</div></article>'''
+            staff_sections += f'''<section class="staff-day"><h4>{html.escape(st['name'])}{'（自分）' if own else ''}<small>{len(items)}件</small></h4>{cards or '<p class="empty">予定なし</p>'}</section>'''
+        sections += f'''<section class="day-card"><h3>{d.month}月{d.day}日（{weekday[i]}）</h3>{staff_sections}</section>'''
+    prev = start-timedelta(days=7); nxt=start+timedelta(days=7)
+    client_options = ''.join(f'<option value="{c["id"]}">{html.escape(c["name"])}</option>' for c in clients)
     return HTMLResponse(f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>週間予定</title>{CSS}
-    <style>.edit-own{{min-width:220px}}.edit-own form{{display:grid;gap:6px;margin:8px 0}}.edit-own label{{font-size:12px}}.edit-own input{{max-width:180px}}@media print{{.no-print,details{{display:none!important}}}}</style></head><body>
-    <header><h1>全スタッフ週間予定</h1></header><div class="container">{staff_nav(staff_id)}
-    <div class="card no-print"><div class="calendar-nav"><a href="/staff/{staff_id}/calendar/week?start_date={prev.isoformat()}">← 前週</a>
-    <strong>{start:%Y/%m/%d}〜{end:%Y/%m/%d}</strong><a href="/staff/{staff_id}/calendar/week?start_date={nxt.isoformat()}">次週 →</a></div>
+    <style>
+    .week-toolbar{{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}}.week-toolbar a{{padding:8px 12px;background:#eef2f7;border-radius:8px;text-decoration:none}}
+    .day-card{{background:#fff;border:1px solid #dbe2ea;border-radius:14px;padding:14px;margin:14px 0;box-shadow:0 1px 3px #0000000a}}.day-card>h3{{margin:0 0 12px;padding-bottom:8px;border-bottom:2px solid #e5eaf0}}
+    .staff-day{{padding:10px 0;border-bottom:1px solid #edf0f4}}.staff-day:last-child{{border:0}}.staff-day h4{{margin:0 0 8px;font-size:15px;display:flex;justify-content:space-between}}.staff-day h4 small{{font-weight:400;color:#64748b}}
+    .visit-card{{display:flex;gap:10px;align-items:flex-start;background:#f8fafc;border-radius:10px;padding:10px;margin:7px 0}}.visit-time{{font-weight:700;white-space:nowrap;min-width:92px}}.visit-main{{flex:1;min-width:0}}.visit-main strong{{display:inline-block;margin-right:8px}}.tag{{font-size:11px;background:#e0edff;color:#1d4ed8;padding:3px 7px;border-radius:20px}}.muted{{font-size:12px;color:#64748b;margin-top:4px;overflow-wrap:anywhere}}.visit-actions{{min-width:84px}}.readonly{{font-size:11px;color:#94a3b8}}.empty{{font-size:12px;color:#94a3b8;margin:5px 0}}
+    .own-edit summary{{font-size:12px;color:#2563eb;cursor:pointer}}.own-edit form{{display:grid;gap:6px;margin:8px 0}}.own-edit label{{font-size:12px}}.own-edit input{{width:100%;box-sizing:border-box}}.add-own{{display:block;text-align:center;padding:12px;background:#eaf2ff;border-radius:10px;text-decoration:none;font-weight:700}}
+    @media(max-width:600px){{.visit-card{{flex-wrap:wrap}}.visit-time{{min-width:100%;font-size:13px}}.visit-actions{{width:100%}}.week-toolbar strong{{width:100%;text-align:center;order:-1}}}}
+    @media print{{.no-print,details{{display:none!important}}.day-card{{break-inside:avoid;box-shadow:none}}}}
+    </style></head><body><header><h1>全スタッフ週間予定</h1></header><div class="container">{staff_nav(staff_id)}
+    <div class="card no-print"><div class="week-toolbar"><a href="/staff/{staff_id}/calendar/week?start_date={prev.isoformat()}">← 前週</a><strong>{start:%Y/%m/%d}〜{end:%Y/%m/%d}</strong><a href="/staff/{staff_id}/calendar/week?start_date={nxt.isoformat()}">次週 →</a></div>
     <form method="get"><input type="date" name="start_date" value="{start.isoformat()}"><button>表示</button><button type="button" onclick="window.print()">印刷／PDF</button></form>
-    <p>全スタッフの予定を確認できます。編集・削除できるのは自分の予定だけです。</p></div>{sections}</div></body></html>''')
+    <p>全員の予定をスタッフ別に表示しています。追加・編集・削除できるのは自分の予定だけです。</p>
+    <a class="add-own" href="/staff/{staff_id}/calendar/week/add?visit_date={date.today().isoformat()}">＋ 自分の予定を追加</a></div>{sections}</div></body></html>''')
+
+
+@app.get("/staff/{staff_id}/calendar/week/add", response_class=HTMLResponse)
+def staff_week_add_page(staff_id: int, visit_date: str = ""):
+    try: selected_date = date.fromisoformat(visit_date).isoformat() if visit_date else date.today().isoformat()
+    except ValueError: selected_date = date.today().isoformat()
+    conn=get_db(); cur=conn.cursor(); cur.execute("SELECT id,name FROM clients ORDER BY name"); clients=cur.fetchall(); conn.close()
+    options=''.join(f'<option value="{c["id"]}">{html.escape(c["name"])}</option>' for c in clients)
+    return HTMLResponse(f'''<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>自分の予定を追加</title>{CSS}</head><body><header><h1>自分の予定を追加</h1></header><div class="container">{staff_nav(staff_id)}<div class="card">
+    <p>ログイン中の自分の予定として登録します。担当スタッフは変更できません。</p><form method="post" action="/staff/{staff_id}/calendar/week/add">
+    <label>訪問日</label><input type="date" name="visit_date" value="{selected_date}" required><label>開始時刻</label><input type="time" name="visit_time" required><label>終了時刻</label><input type="time" name="end_time">
+    <label>業務区分</label><select name="service_type"><option>看護</option><option>リハビリ</option></select><label>利用者</label><select name="client_id" required><option value="">利用者を選択</option>{options}</select>
+    <label>訪問先（空欄なら利用者住所）</label><input name="address"><label>メモ</label><textarea name="memo" rows="3"></textarea><button type="submit">自分の予定を登録</button></form></div></div></body></html>''')
+
+
+@app.post("/staff/{staff_id}/calendar/week/add")
+def staff_week_add(staff_id: int, visit_date: str = Form(...), visit_time: str = Form(...), end_time: str = Form(""), client_id: int = Form(...), address: str = Form(""), memo: str = Form(""), service_type: str = Form("看護")):
+    try: parsed=date.fromisoformat(visit_date).isoformat()
+    except ValueError: return HTMLResponse("<meta charset='utf-8'>日付が正しくありません。", status_code=400)
+    conn=get_db(); cur=conn.cursor(); cur.execute("SELECT name,address FROM clients WHERE id=?",(client_id,)); client=cur.fetchone()
+    if client is None: conn.close(); return HTMLResponse("利用者が見つかりません。",status_code=404)
+    conflict=visit_conflict(conn,staff_id,parsed,visit_time,end_time)
+    if conflict: conn.close(); return HTMLResponse(f"<meta charset='utf-8'>{html.escape(conflict)} <a href='/staff/{staff_id}/calendar/week/add?visit_date={parsed}'>戻る</a>",status_code=409)
+    cur.execute("INSERT INTO visits (staff_id,visit_date,visit_time,patient_name,address,memo,client_id,end_time,service_type,is_day_off) VALUES (?,?,?,?,?,?,?,?,?,0)",(staff_id,parsed,visit_time,client["name"],address or client["address"] or "",memo,client_id,end_time,service_type if service_type in ("看護","リハビリ") else "看護"))
+    conn.commit(); conn.close(); return RedirectResponse(f"/staff/{staff_id}/calendar/week?start_date={parsed}",status_code=303)
 
 
 @app.post("/staff/{staff_id}/calendar/week/{visit_id}/edit")
@@ -1780,7 +1815,18 @@ def staff_requests(staff_id: int):
         ORDER BY start_date DESC, id DESC
     """, (staff_id,))
     requests = cur.fetchall()
+    cur.execute("SELECT grant_date, granted_days FROM paid_leave_grants WHERE staff_id=? AND grant_date!='' AND grant_date<=date('now','localtime') ORDER BY grant_date DESC, id DESC", (staff_id,))
+    grant_rows = cur.fetchall()
+    cur.execute("SELECT COALESCE(SUM(granted_days),0) FROM paid_leave_grants WHERE staff_id=? AND grant_date!='' AND grant_date<=date('now','localtime')", (staff_id,))
+    granted_total = float(cur.fetchone()[0] or 0)
     conn.close()
+    last_grant_date = grant_rows[0]["grant_date"] if grant_rows else ""
+    paid_used = 0
+    for lr in requests:
+        if lr["status"] == "承認" and (lr["leave_type"] or "普通の休み") == "有給休暇":
+            try: paid_used += (date.fromisoformat(lr["end_date"])-date.fromisoformat(lr["start_date"])).days+1
+            except (ValueError,TypeError): pass
+    paid_remaining = granted_total - paid_used
 
     approved_days = 0
     paid_days = 0
@@ -1822,6 +1868,10 @@ def staff_requests(staff_id: int):
     <div class="container">{staff_nav(staff_id)}
       <div class="card">
         <h2>{html.escape(staff["name"])} さんの休暇履歴</h2>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;margin:16px 0;">
+          <div class="info-box" style="flex:1;min-width:140px;margin:0;"><div class="small">直近の有給付与日</div><strong style="font-size:20px;">{html.escape(format_wareki(last_grant_date)) if last_grant_date else '未登録'}</strong></div>
+          <div class="info-box" style="flex:1;min-width:140px;margin:0;"><div class="small">有給残日数</div><strong style="font-size:26px;color:#1677c8;">{paid_remaining:g}日</strong></div>
+        </div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;margin:16px 0;">
           <div class="info-box" style="flex:1;min-width:140px;margin:0;"><div class="small">普通の休み（承認済み）</div><strong style="font-size:26px;color:#64748b;">{approved_days}日</strong></div>
           <div class="info-box" style="flex:1;min-width:140px;margin:0;"><div class="small">有給取得日数（承認済み）</div><strong style="font-size:26px;color:#1677c8;">{paid_days}日</strong></div>
