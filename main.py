@@ -2917,7 +2917,7 @@ def admin_visits():
 
             <td>
 
-                <a href="/admin/visits/{visit["id"]}/edit">
+                <a href="/admin/visits/{visit["id"]}/edit?return_to=%2Fadmin%2Fvisits">
                     <button type="button">
                         編集
                     </button>
@@ -3341,7 +3341,11 @@ def add_visit(
     "/admin/visits/{visit_id}/edit",
     response_class=HTMLResponse
 )
-def edit_visit_page(visit_id: int):
+def edit_visit_page(visit_id: int, return_to: str = "/admin/calendar"):
+
+    # 戻り先は許可した画面だけに限定してオープンリダイレクトを防ぐ
+    if return_to not in ("/admin/calendar", "/admin/visits"):
+        return_to = "/admin/calendar"
 
     conn = get_db()
     cur = conn.cursor()
@@ -3499,7 +3503,7 @@ def edit_visit_page(visit_id: int):
         {admin_nav()}
 
         <div style="margin:12px 0 16px;">
-            <a href="/admin/calendar" class="button" style="display:inline-block;text-decoration:none;padding:10px 14px;border-radius:8px;background:#e5e7eb;color:#111827;font-weight:600;">← カレンダーに戻る</a>
+            <a href="{return_to}" class="button" style="display:inline-block;text-decoration:none;padding:10px 14px;border-radius:8px;background:#e5e7eb;color:#111827;font-weight:600;">← {"訪問予定一覧に戻る" if return_to == "/admin/visits" else "カレンダーに戻る"}</a>
         </div>
 
         <div class="card">
@@ -3508,6 +3512,7 @@ def edit_visit_page(visit_id: int):
                 action="/admin/visits/{visit_id}/edit"
                 method="post"
             >
+                <input type="hidden" name="return_to" value="{return_to}">
 
                 <label>スタッフを検索（氏名・フリガナ・番号）</label>
                 <input type="search" id="staff_search" placeholder="名前・フリガナ・番号で検索" oninput="filterStaff()">
@@ -3632,6 +3637,7 @@ def edit_visit_page(visit_id: int):
 @app.post("/admin/visits/{visit_id}/edit")
 def edit_visit(
     visit_id: int,
+    return_to: str = Form("/admin/calendar"),
     staff_id: int = Form(...),
     visit_date: str = Form(...),
     visit_time: str = Form(...),
@@ -3704,10 +3710,9 @@ def edit_visit(
     conn.commit()
     conn.close()
 
-    return RedirectResponse(
-        "/admin/calendar",
-        status_code=303
-    )
+    if return_to not in ("/admin/calendar", "/admin/visits"):
+        return_to = "/admin/calendar"
+    return RedirectResponse(return_to, status_code=303)
 
 
 @app.post("/admin/visits/{visit_id}/delete")
