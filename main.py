@@ -1137,6 +1137,7 @@ def staff_calendar(
     staff_id: int,
     year: int = None,
     month: int = None,
+    selected_staff_id: str = "",
     service_type: str = "all"
 ):
 
@@ -1167,6 +1168,19 @@ def staff_calendar(
         conn.close()
         return HTMLResponse("スタッフが見つかりません。")
 
+    cur.execute("SELECT id, name, staff_number FROM staff WHERE COALESCE(show_in_schedule,1)=1 ORDER BY COALESCE(staff_number,999999), name")
+    staff_rows = cur.fetchall()
+    if staff_filter != "all" and not staff_filter.isdigit():
+        staff_filter = "all"
+    if staff_filter != "all" and not any(str(st["id"]) == staff_filter for st in staff_rows):
+        staff_filter = "all"
+    visible_staff_rows = [st for st in staff_rows if staff_filter == "all" or str(st["id"]) == staff_filter]
+    if not selected_staff_id:
+        selected_staff_id = str(staff_id)
+    if selected_staff_id != "all" and not selected_staff_id.isdigit():
+        selected_staff_id = str(staff_id)
+    selected_staff_int = int(selected_staff_id) if selected_staff_id != "all" else None
+
     cur.execute("""
         SELECT
             visits.*,
@@ -1179,11 +1193,14 @@ def staff_calendar(
         ON visits.client_id = clients.id
         WHERE visits.visit_date >= ?
         AND visits.visit_date < ?
+        AND (? = 1 OR visits.staff_id = ?)
         AND (? = 'all' OR COALESCE(visits.service_type, '看護') = ?)
         ORDER BY visits.visit_date, visits.visit_time, staff.name
     """, (
         first_day.isoformat(),
         next_month_date.isoformat(),
+        1 if selected_staff_id == "all" else 0,
+        selected_staff_int,
         service_type, service_type
     ))
 
@@ -1279,14 +1296,14 @@ def staff_calendar(
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>全スタッフのカレンダー</title>
+        <title>スタッフカレンダー</title>
         {CSS}
     </head>
 
     <body>
 
     <header>
-        <h1>全スタッフのカレンダー</h1>
+        <h1>スタッフカレンダー</h1>
     </header>
 
     <div class="container">
@@ -1297,7 +1314,7 @@ def staff_calendar(
 
             <div class="calendar-nav">
 
-                <a href="/staff/{staff_id}/calendar?year={prev_year}&month={prev_month}&service_type={quote(service_type)}">
+                <a href="/staff/{staff_id}/calendar?year={prev_year}&month={prev_month}&selected_staff_id={quote(selected_staff_id)}&service_type={quote(service_type)}">
                     ← 前月
                 </a>
 
@@ -1305,7 +1322,7 @@ def staff_calendar(
                     {year}年{month}月
                 </h2>
 
-                <a href="/staff/{staff_id}/calendar?year={next_year}&month={next_month}&service_type={quote(service_type)}">
+                <a href="/staff/{staff_id}/calendar?year={next_year}&month={next_month}&selected_staff_id={quote(selected_staff_id)}&service_type={quote(service_type)}">
                     次月 →
                 </a>
 
@@ -1313,9 +1330,12 @@ def staff_calendar(
 
             <form method="get" class="filter-row no-print">
                 <input type="hidden" name="year" value="{year}"><input type="hidden" name="month" value="{month}">
+                <div><label>スタッフ検索</label><input type="text" id="calendarStaffSearch" placeholder="スタッフ名・番号で検索" oninput="filterStaffOptions('calendarStaffSearch','calendarStaffSelect')"></div>
+                <div><label>表示するスタッフ</label><select id="calendarStaffSelect" name="selected_staff_id"><option value="all" {"selected" if selected_staff_id == "all" else ""}>全員</option>{''.join(f'<option value="{st["id"]}" {"selected" if selected_staff_id == str(st["id"]) else ""}>{html.escape(str(st["staff_number"] or ""))} {html.escape(st["name"])}</option>' for st in staff_rows)}</select></div>
                 <div><label>業務区分</label><select name="service_type"><option value="all" {"selected" if service_type == "all" else ""}>すべて</option><option value="看護" {"selected" if service_type == "看護" else ""}>看護のみ</option><option value="リハビリ" {"selected" if service_type == "リハビリ" else ""}>リハビリのみ</option></select></div>
-                <button type="submit">絞り込む</button><button type="button" class="print-button" onclick="window.print()">印刷／PDF</button>
+                <button type="submit">表示</button><button type="button" class="print-button" onclick="window.print()">印刷／PDF</button>
             </form>
+            <script>function filterStaffOptions(inputId,selectId){{const q=document.getElementById(inputId).value.toLowerCase();const sel=document.getElementById(selectId);for(const o of sel.options){{if(o.value==='all'){{o.hidden=false;continue;}}o.hidden=!o.text.toLowerCase().includes(q);}}}}</script>
 
             <table class="calendar">
 
@@ -1366,8 +1386,9 @@ def staff_visits(staff_id: int):
         JOIN staff ON staff.id = visits.staff_id
         LEFT JOIN clients
         ON visits.client_id = clients.id
-        ORDER BY visits.visit_date, visits.visit_time, staff.name
-    """)
+        WHERE visits.staff_id = ?
+        ORDER BY visits.visit_date, visits.visit_time
+    """, (staff_id,))
 
     visits = cur.fetchall()
     conn.close()
@@ -1537,7 +1558,7 @@ def staff_visits(staff_id: int):
 # =========================================================
 
 @app.get("/staff/{staff_id}/calendar/week", response_class=HTMLResponse)
-def staff_week_calendar(staff_id: int, start_date: str = ""):
+def staff_week_calendar(staff_id: int, start_date: str = "", staff_filter: str = "all"):
     try:
         start = date.fromisoformat(start_date) if start_date else date.today()
         start -= timedelta(days=start.weekday())
@@ -1560,7 +1581,7 @@ def staff_week_calendar(staff_id: int, start_date: str = ""):
     for i in range(7):
         d = start + timedelta(days=i); staff_sections = ""
         day_groups = grouped.get(d.isoformat(), {})
-        for st in staff_rows:
+        for st in visible_staff_rows:
             own = st["id"] == staff_id
             items = day_groups.get(st["id"], [])
             cards = ""
@@ -1592,9 +1613,13 @@ def staff_week_calendar(staff_id: int, start_date: str = ""):
     @media(max-width:600px){{.visit-card{{flex-wrap:wrap}}.visit-time{{min-width:100%;font-size:13px}}.visit-actions{{width:100%}}.week-toolbar strong{{width:100%;text-align:center;order:-1}}}}
     @media print{{.no-print,details{{display:none!important}}.day-card{{break-inside:avoid;box-shadow:none}}}}
     </style></head><body><header><h1>全スタッフ週間予定</h1></header><div class="container">{staff_nav(staff_id)}
-    <div class="card no-print"><div class="week-toolbar"><a href="/staff/{staff_id}/calendar/week?start_date={prev.isoformat()}">← 前週</a><strong>{start:%Y/%m/%d}〜{end:%Y/%m/%d}</strong><a href="/staff/{staff_id}/calendar/week?start_date={nxt.isoformat()}">次週 →</a></div>
-    <form method="get"><input type="date" name="start_date" value="{start.isoformat()}"><button>表示</button><button type="button" onclick="window.print()">印刷／PDF</button></form>
-    <p>全員の予定をスタッフ別に表示しています。追加・編集・削除できるのは自分の予定だけです。</p>
+    <div class="card no-print"><div class="week-toolbar"><a href="/staff/{staff_id}/calendar/week?start_date={prev.isoformat()}&staff_filter={quote(staff_filter)}">← 前週</a><strong>{start:%Y/%m/%d}〜{end:%Y/%m/%d}</strong><a href="/staff/{staff_id}/calendar/week?start_date={nxt.isoformat()}&staff_filter={quote(staff_filter)}">次週 →</a></div>
+    <form method="get" class="staff-filter-form"><input type="date" name="start_date" value="{start.isoformat()}">
+    <input type="text" id="weekStaffSearch" placeholder="スタッフ名・番号で検索" oninput="filterStaffOptions('weekStaffSearch','weekStaffSelect')">
+    <select id="weekStaffSelect" name="staff_filter"><option value="all" {"selected" if staff_filter == "all" else ""}>全スタッフを表示</option>{''.join(f'<option value="{st["id"]}" {"selected" if staff_filter == str(st["id"]) else ""}>{html.escape(str(st["staff_number"] or ""))} {html.escape(st["name"])}</option>' for st in staff_rows)}</select>
+    <button>表示</button><button type="button" onclick="window.print()">印刷／PDF</button></form>
+    <p>全員の予定を確認できます。スタッフを選ぶと、その人の予定だけを表示します。追加・編集・削除できるのは自分の予定だけです。</p>
+    <script>function filterStaffOptions(inputId,selectId){{const q=document.getElementById(inputId).value.toLowerCase();const sel=document.getElementById(selectId);for(const o of sel.options){{if(o.value==='all'){{o.hidden=false;continue;}}o.hidden=!o.text.toLowerCase().includes(q);}}}}</script>
     <a class="add-own" href="/staff/{staff_id}/calendar/week/add?visit_date={date.today().isoformat()}">＋ 自分の予定を追加</a></div>{sections}</div></body></html>''')
 
 
