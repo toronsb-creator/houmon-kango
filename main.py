@@ -1170,11 +1170,8 @@ def staff_calendar(
 
     cur.execute("SELECT id, name, staff_number FROM staff WHERE COALESCE(show_in_schedule,1)=1 ORDER BY COALESCE(staff_number,999999), name")
     staff_rows = cur.fetchall()
-    if staff_filter != "all" and not staff_filter.isdigit():
-        staff_filter = "all"
-    if staff_filter != "all" and not any(str(st["id"]) == staff_filter for st in staff_rows):
-        staff_filter = "all"
-    visible_staff_rows = [st for st in staff_rows if staff_filter == "all" or str(st["id"]) == staff_filter]
+    # この画面では selected_staff_id で表示対象を管理する。
+    # staff_filter は週間予定側のパラメータなので、ここでは参照しない。
     if not selected_staff_id:
         selected_staff_id = str(staff_id)
     if selected_staff_id != "all" and not selected_staff_id.isdigit():
