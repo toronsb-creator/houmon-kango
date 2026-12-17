@@ -1565,6 +1565,18 @@ def staff_week_calendar(staff_id: int, start_date: str = "", staff_filter: str =
     conn = get_db(); cur = conn.cursor()
     cur.execute("SELECT id, name, staff_number FROM staff WHERE COALESCE(show_in_schedule,1)=1 ORDER BY COALESCE(staff_number,999999), name")
     staff_rows = cur.fetchall()
+    # 表示対象を選択スタッフで絞り込む（未選択・不正値なら全員）
+    visible_staff_rows = staff_rows
+    if staff_filter and staff_filter != "all":
+        try:
+            selected_staff_id = int(staff_filter)
+            filtered_rows = [st for st in staff_rows if st["id"] == selected_staff_id]
+            if filtered_rows:
+                visible_staff_rows = filtered_rows
+            else:
+                staff_filter = "all"
+        except (TypeError, ValueError):
+            staff_filter = "all"
     cur.execute('''SELECT visits.*, staff.name AS staff_name, COALESCE(clients.name, visits.patient_name) AS client_name
         FROM visits JOIN staff ON staff.id=visits.staff_id LEFT JOIN clients ON clients.id=visits.client_id
         WHERE visits.visit_date BETWEEN ? AND ? ORDER BY visits.visit_date, visits.visit_time, staff.name''', (start.isoformat(), end.isoformat()))
